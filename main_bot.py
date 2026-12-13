@@ -1,199 +1,204 @@
-import discord
-from discord.ext import commands
-import os
-import asyncio
+from __future__ import annotations
+
 import logging
-import json # For role interactions if handled here
-import time # For role interactions if handled here
+from logging.handlers import RotatingFileHandler
+import os
+from pathlib import Path
+
+import discord
+from discord import app_commands
+from discord.ext import commands
 from dotenv import load_dotenv
-# deque is not needed here anymore
 
-# --- Load Environment Variables ---
+BASE_DIR = Path(__file__).resolve().parent
+load_dotenv(BASE_DIR / ".env")
 load_dotenv()
-TOKEN = os.getenv('DISCORD_TOKEN')
-GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
-
-# --- Logging ---
-# Keep logging setup as before
-logging.basicConfig(level=logging.INFO)
-handler = logging.FileHandler(filename='discord_bot.log', encoding='utf-8', mode='w')
-handler.setFormatter(logging.Formatter('%(asctime)s:%(levelname)s:%(name)s: %(message)s'))
-logging.getLogger().addHandler(handler)
-
-# --- Bot Intents ---
-intents = discord.Intents.default()
-intents.message_content = True
-intents.voice_states = True
-intents.members = True
-
-# --- Bot Class ---
-class MusicBot(commands.Bot):
-    def __init__(self):
-        super().__init__(command_prefix="!", intents=intents) # Prefix optional if only slash
-
-        # --- State Dictionaries REMOVED from Bot instance ---
-        # Let Cogs manage their own state
-
-        # --- State needed for interactions handled in main bot ---
-        self.role_mappings = {} # Role Cog will populate this
-        self.role_cog_instance = None # To access Role Cog methods/state if needed
 
 
-    async def setup_hook(self):
-        """Loads extensions (Cogs) and syncs commands."""
-        print("Running setup hook...")
-        logging.info("Running setup hook...")
-        cogs_to_load = ['cogs.music_cog', 'cogs.role_assign_cog', 'cogs.admin_cog']
+def configure_logging() -> None:
+    """Configure console and rotating file logging."""
+    level_name = os.getenv("LOG_LEVEL", "INFO").upper()
+    log_level = getattr(logging, level_name, logging.INFO)
 
-        if GOOGLE_API_KEY:
-             cogs_to_load.append('cogs.ai_cog')
+    formatter = logging.Formatter(
+        "%(asctime)s:%(levelname)s:%(name)s: %(message)s"
+    )
+
+    file_handler = RotatingFileHandler(
+        filename=BASE_DIR / "discord_bot.log",
+        maxBytes=5 * 1024 * 1024,
+        backupCount=3,
+        encoding="utf-8",
+    )
+    file_handler.setFormatter(formatter)
+
+    stream_handler = logging.StreamHandler()
+    stream_handler.setFormatter(formatter)
+
+    root_logger = logging.getLogger()
+    root_logger.setLevel(log_level)
+    root_logger.handlers.clear()
+    root_logger.addHandler(file_handler)
+    root_logger.addHandler(stream_handler)
+
+
+def _create_intents() -> discord.Intents:
+    intents = discord.Intents.default()
+    intents.message_content = True
+    intents.voice_states = True
+    intents.members = True
+    return intents
+
+
+async def _send_ephemeral(interaction: discord.Interaction, message: str) -> None:
+    """Safely send an ephemeral response whether or not the interaction was deferred."""
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
         else:
-             print("WARNING: GOOGLE_API_KEY not set. Skipping AICog loading.")
-             logging.warning("GOOGLE_API_KEY not set. Skipping AICog loading.")
+            await interaction.response.send_message(message, ephemeral=True)
+    except discord.HTTPException:
+        logging.debug("Failed to send error message for interaction %s", interaction.id)
+
+
+class MusicBot(commands.Bot):
+    def __init__(self) -> None:
+        super().__init__(command_prefix="!", intents=_create_intents())
+
+    async def setup_hook(self) -> None:
+        """Load cogs, register error handlers, and sync slash commands."""
+        logging.info("Running setup hook...")
+        self.tree.on_error = self.on_app_command_error
+
+        try:
+            import davey  # noqa: F401
+        except ImportError:
+            logging.warning(
+                "The 'davey' package is not installed. Discord requires DAVE E2EE for voice "
+                "connections (discord.py >= 2.7.0). Install with: pip install 'discord.py[voice]>=2.7.0'"
+            )
+
+        cogs_to_load = [
+            "cogs.music_cog",
+            "cogs.role_assign_cog",
+            "cogs.admin_cog",
+        ]
+
+        if os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"):
+            cogs_to_load.append("cogs.ai_cog")
+        else:
+            logging.warning(
+                "Neither GEMINI_API_KEY nor GOOGLE_API_KEY is set. Skipping cogs.ai_cog."
+            )
 
         for extension in cogs_to_load:
             try:
                 await self.load_extension(extension)
-                print(f"Successfully loaded extension: {extension}")
-                logging.info(f"Successfully loaded extension: {extension}")
-            except Exception as e:
-                print(f"ERROR: Failed to load '{extension}': {e}")
-                logging.exception(f"Failed to load extension {extension}")
+                logging.info("Loaded extension: %s", extension)
+            except Exception:
+                logging.exception("Failed to load extension: %s", extension)
 
-        # Get RoleAssignCog instance AFTER loading and link mappings
-        self.role_cog_instance = self.get_cog('RoleAssignCog')
-        if self.role_cog_instance and hasattr(self.role_cog_instance, 'role_mappings'):
-             self.role_mappings = self.role_cog_instance.role_mappings # Link reference
-             logging.info("Linked role_mappings from RoleAssignCog to main bot.")
-        else:
-             logging.warning("Could not find RoleAssignCog or its role_mappings after load.")
+        await self._sync_commands()
 
-
-        # Sync commands AFTER loading extensions
-        print("Syncing commands...")
-        logging.info("Syncing commands...")
+    async def _sync_commands(self) -> None:
+        """Sync slash commands to a test guild (if SYNC_GUILD_ID is set) or globally."""
+        sync_guild_raw = os.getenv("SYNC_GUILD_ID", "").strip()
         try:
-            # --- CHOOSE SYNC METHOD ---
-            synced = await self.tree.sync()
-            print(f"Synced {len(synced)} command(s) globally.")
-            logging.info(f"Synced {len(synced)} command(s) globally.")
-            # --- OR ---
-            # GUILD_ID = YOUR_TEST_GUILD_ID # Replace
-            # guild_obj = discord.Object(id=GUILD_ID)
-            # self.tree.copy_global_to(guild=guild_obj)
-            # synced = await self.tree.sync(guild=guild_obj)
-            # print(f"Synced {len(synced)} command(s) to guild {GUILD_ID}.")
-            # logging.info(f"Synced {len(synced)} command(s) to guild {GUILD_ID}.")
-            # --- CHOOSE SYNC METHOD ---
-        except Exception as e:
-            print(f"Error syncing commands: {e}")
-            logging.exception("Command sync failed")
+            if sync_guild_raw:
+                guild_id = int(sync_guild_raw)
+                guild_obj = discord.Object(id=guild_id)
+                self.tree.copy_global_to(guild=guild_obj)
+                synced = await self.tree.sync(guild=guild_obj)
+                logging.info("Synced %d command(s) to guild %d.", len(synced), guild_id)
+            else:
+                synced = await self.tree.sync()
+                logging.info("Synced %d command(s) globally.", len(synced))
+        except ValueError:
+            logging.error("Invalid SYNC_GUILD_ID '%s'; must be an integer.", sync_guild_raw)
+        except Exception:
+            logging.exception("Failed to sync application commands.")
 
-    async def on_ready(self):
-        """Called when the bot is ready."""
-        print(f'Logged in as {self.user.name} ({self.user.id})')
-        print(f'discord.py version: {discord.__version__}')
-        print('Ready and operational.')
-        logging.info(f'Bot logged in as {self.user.name}')
-        # Role config loading is now handled by the RoleAssignCog init
+    async def on_app_command_error(
+        self,
+        interaction: discord.Interaction,
+        error: app_commands.AppCommandError,
+    ) -> None:
+        """Global slash command error handler."""
+        if isinstance(error, app_commands.MissingPermissions):
+            perms = ", ".join(p.replace("_", " ").title() for p in error.missing_permissions)
+            await _send_ephemeral(
+                interaction,
+                f"❌ You need the following permission(s) to use this command: **{perms}**.",
+            )
+            return
 
-    async def on_interaction(self, interaction: discord.Interaction):
-        """Global interaction listener, primarily for persistent role buttons."""
-        custom_id = interaction.data.get('custom_id', '')
+        if isinstance(error, app_commands.BotMissingPermissions):
+            perms = ", ".join(p.replace("_", " ").title() for p in error.missing_permissions)
+            await _send_ephemeral(
+                interaction,
+                f"❌ I am missing the required permission(s): **{perms}**.",
+            )
+            return
 
-        # --- Persistent Role Button Handling ---
-        if custom_id.startswith("role_assign_"):
-            logging.debug(f"Handling persistent role button click: {custom_id}")
-            # Ensure the cog holding the logic and mappings is loaded
-            if not self.role_cog_instance:
-                 logging.warning("RoleAssignCog instance not found in on_interaction.")
-                 try:
-                      if not interaction.response.is_done(): await interaction.response.send_message("Role system unavailable.", ephemeral=True)
-                      else: await interaction.followup.send("Role system unavailable.", ephemeral=True)
-                 except discord.NotFound: pass # Ignore if interaction already gone
-                 return
+        if isinstance(error, app_commands.CommandOnCooldown):
+            await _send_ephemeral(
+                interaction,
+                f"⏳ This command is on cooldown. Try again in **{error.retry_after:.1f}s**.",
+            )
+            return
 
-            # Delegate the actual role handling logic maybe? Or keep it here?
-            # Keeping it here for now, but requires self.bot.role_mappings to be linked correctly.
-            try:
-                role_id = int(custom_id.split('_')[-1])
-            except (IndexError, ValueError):
-                 if not interaction.response.is_done(): await interaction.response.send_message("Invalid button ID.", ephemeral=True); return
-                 else: await interaction.followup.send("Invalid button ID.", ephemeral=True); return
+        if isinstance(error, app_commands.NoPrivateMessage):
+            await _send_ephemeral(interaction, "❌ This command can only be used in a server.")
+            return
 
-            guild = interaction.guild
-            if not guild or not isinstance(interaction.user, discord.Member):
-                 if not interaction.response.is_done(): await interaction.response.send_message("Guild/Member context error.", ephemeral=True); return
-                 else: await interaction.followup.send("Guild/Member context error.", ephemeral=True); return
-            member = interaction.user
+        if isinstance(error, app_commands.CheckFailure):
+            await _send_ephemeral(
+                interaction,
+                "❌ You do not meet the requirements to use this command.",
+            )
+            return
 
-            # --- Check if role is configured in the mappings LINKED from the cog ---
-            guild_map = self.role_mappings.get(guild.id, {})
-            if role_id not in guild_map:
-                 if not interaction.response.is_done(): await interaction.response.send_message("Role not configured for this button.", ephemeral=True); return
-                 else: await interaction.followup.send("Role not configured for this button.", ephemeral=True); return
+        original = error.original if isinstance(error, app_commands.CommandInvokeError) else error
+        command_name = interaction.command.name if interaction.command else "unknown"
+        logging.error(
+            "Unhandled error in /%s (guild=%s, user=%s)",
+            command_name,
+            interaction.guild_id,
+            interaction.user.id,
+            exc_info=(type(original), original, original.__traceback__),
+        )
+        await _send_ephemeral(
+            interaction,
+            "❌ An unexpected error occurred while running that command.",
+        )
 
-            role = guild.get_role(role_id)
-            if not role:
-                 if not interaction.response.is_done(): await interaction.response.send_message("Role not found on server.", ephemeral=True); return
-                 else: await interaction.followup.send("Role not found on server.", ephemeral=True); return
+    async def on_ready(self) -> None:
+        if self.user is not None:
+            logging.info(
+                "Logged in as %s (%s) | discord.py %s | %d guild(s)",
+                self.user.name,
+                self.user.id,
+                discord.__version__,
+                len(self.guilds),
+            )
 
-            # Permission Checks (Bot)
-            if not guild.me.guild_permissions.manage_roles:
-                 if not interaction.response.is_done(): await interaction.response.send_message("I lack 'Manage Roles' permission.", ephemeral=True); return
-                 else: await interaction.followup.send("I lack 'Manage Roles' permission.", ephemeral=True); return
-            if guild.me.top_role <= role:
-                 if not interaction.response.is_done(): await interaction.response.send_message(f"My role isn't high enough for '{role.name}'.", ephemeral=True); return
-                 else: await interaction.followup.send(f"My role isn't high enough for '{role.name}'.", ephemeral=True); return
 
-            # Defer before role modification
-            if not interaction.response.is_done():
-                await interaction.response.defer(ephemeral=True)
+def main() -> None:
+    configure_logging()
+    token = os.getenv("DISCORD_TOKEN", "").strip()
+    if not token:
+        logging.critical("DISCORD_TOKEN environment variable is not set.")
+        raise SystemExit(1)
 
-            # --- Toggle Role ---
-            try:
-                action = ""
-                if role in member.roles:
-                    await member.remove_roles(role, reason="Self-removed via persistent button")
-                    action = "removed"
-                else:
-                    await member.add_roles(role, reason="Self-assigned via persistent button")
-                    action = "added"
-                await interaction.followup.send(f"✅ Role '{role.name}' {action}.", ephemeral=True)
-                logging.info(f"[Persistent] {action.capitalize()} role {role.id} for {member.id} G{guild.id}")
-            except discord.Forbidden:
-                 await interaction.followup.send(f"❌ Forbidden: Cannot modify role '{role.name}'.", ephemeral=True)
-                 logging.warning(f"[Persistent] Forbidden role {role.id} for {member.id} G{guild.id}")
-            except discord.HTTPException as e:
-                 await interaction.followup.send(f"❌ Error modifying role: {e}", ephemeral=True)
-                 logging.error(f"[Persistent] HTTPException role {role.id} for {member.id}: {e}")
-            except Exception as e:
-                 await interaction.followup.send(f"❌ Unexpected error.", ephemeral=True)
-                 logging.exception(f"[Persistent] Unexpected error role {role.id} user {member.id}")
+    bot = MusicBot()
+    try:
+        bot.run(token, log_handler=None)
+    except discord.LoginFailure:
+        logging.critical("Invalid DISCORD_TOKEN. Check your .env file.")
+        raise SystemExit(1)
+    except KeyboardInterrupt:
+        logging.info("Bot shutdown requested.")
 
-        # --- Dispatch other interactions (might not be needed) ---
-        # If slash commands / other component interactions are handled by cogs,
-        # the bot usually dispatches them automatically.
-        # You might need this if you have global checks or prefix commands.
-        # elif interaction.type == discord.InteractionType.application_command and not custom_id:
-        #    pass # Let the command tree handle it
 
-# --- Run the Bot ---
 if __name__ == "__main__":
-    if TOKEN is None:
-        print("ERROR: DISCORD_TOKEN environment variable not set!")
-        logging.critical("DISCORD_TOKEN environment variable not set!")
-    else:
-        bot_instance = MusicBot()
-        try:
-            # Use asyncio.run with bot.start() which handles the event loop
-            asyncio.run(bot_instance.start(TOKEN))
-        except discord.LoginFailure:
-            print("ERROR: Invalid Discord Token.")
-            logging.critical("Invalid Discord Token.")
-        except KeyboardInterrupt:
-             print("Bot shutdown requested.")
-             logging.info("Bot shutdown requested via KeyboardInterrupt.")
-        except Exception as e:
-             print(f"An critical error occurred during bot execution: {e}")
-             logging.exception("Critical error running bot")
+    main()

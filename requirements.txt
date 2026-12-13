@@ -1,0 +1,4 @@
+discord.py[voice]>=2.7.0
+yt-dlp[default,deno]>=2026.1.0
+google-genai>=1.0.0
+python-dotenv>=1.0.0

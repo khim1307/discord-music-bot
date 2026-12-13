@@ -6,19 +6,27 @@ cookies.txt
 
 # Python Virtual Environment
 venv/
-/venv/ # Alternate common pattern
+.venv/
 
 # Python cache files
 __pycache__/
-*.pyc
-*.pyo
+*.py[cod]
+*$py.class
 
-# Temporary download files (if any)
+# Logs and backups
+*.log
+*.log.*
+*.save
+
+# Temporary download files
+downloads/
 *.webm
 *.m4a
 *.mp3
 *.part
 
-# OS generated files (optional)
+# IDE / OS generated files
+.vscode/
+.idea/
 .DS_Store
 Thumbs.db

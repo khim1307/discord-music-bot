@@ -1,77 +1,152 @@
+from __future__ import annotations
+
+import logging
+import os
+
 import discord
 from discord import app_commands
 from discord.ext import commands
-import google.generativeai as genai
-import os
-import logging
-from dotenv import load_dotenv
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types
 
-load_dotenv()
-GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY")
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+DISCORD_MAX_MESSAGE_LENGTH = 2000
+MAX_PROMPT_PREVIEW = 250
 
-# Configure Google AI Client
-if GOOGLE_API_KEY:
-    try:
-        genai.configure(api_key=GOOGLE_API_KEY)
-        logging.info("Google AI Client configured successfully (AICog).")
-    except Exception as e:
-         logging.error(f"Failed to configure Google AI Client (AICog): {e}")
-         GOOGLE_API_KEY = None
-else:
-    logging.warning("GOOGLE_API_KEY not found. AICog will be limited.")
 
-safety_settings = [ # Example safety settings
-    {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_MEDIUM_AND_ABOVE"},
-    # ... Add others as needed
-]
-generation_config = {"max_output_tokens": 2000}
+def _get_api_key() -> str | None:
+    key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    return key.strip() if key and key.strip() else None
+
 
 class AICog(commands.Cog):
-    def __init__(self, bot: commands.Bot):
+    def __init__(self, bot: commands.Bot, *, api_key: str, model_name: str) -> None:
         self.bot = bot
-        self.model = None
-        if GOOGLE_API_KEY:
+        self.model_name = model_name
+        self.client = genai.Client(api_key=api_key)
+        self.generation_config = types.GenerateContentConfig(
+            max_output_tokens=1500,
+            safety_settings=[
+                types.SafetySetting(
+                    category=types.HarmCategory.HARM_CATEGORY_HARASSMENT,
+                    threshold=types.HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE,
+                ),
+                types.SafetySetting(
+                    category=types.HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+                    threshold=types.HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE,
+                ),
+                types.SafetySetting(
+                    category=types.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
+                    threshold=types.HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE,
+                ),
+                types.SafetySetting(
+                    category=types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
+                    threshold=types.HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE,
+                ),
+            ],
+        )
+        logging.info("AICog initialized with model '%s'.", self.model_name)
+
+    async def cog_unload(self) -> None:
+        aio_client = getattr(self.client, "aio", None)
+        aclose_fn = getattr(aio_client, "aclose", None)
+        if callable(aclose_fn):
             try:
-                self.model = genai.GenerativeModel(
-                    model_name="gemini-1.5-flash", # Or your preferred model
-                    generation_config=generation_config,
-                    safety_settings=safety_settings
-                )
-                logging.info("Google AI Model initialized (AICog).")
-            except Exception as e:
-                logging.error(f"Failed to initialize Google AI Model (AICog): {e}")
-        else:
-             logging.warning("Google AI Model not initialized in AICog (No API Key).")
+                await aclose_fn()
+            except Exception as exc:
+                logging.debug("Error closing async Gemini client: %s", exc)
+        close_fn = getattr(self.client, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception as exc:
+                logging.debug("Error closing Gemini client: %s", exc)
 
-    @app_commands.command(name="ask", description="Ask the AI (Gemini) a question.")
+    @staticmethod
+    def _extract_response_text(response: types.GenerateContentResponse, prompt: str) -> str:
+        prompt_feedback = getattr(response, "prompt_feedback", None)
+        block_reason = getattr(prompt_feedback, "block_reason", None)
+        if block_reason:
+            reason_name = getattr(block_reason, "name", str(block_reason))
+            logging.warning("AI prompt blocked (%s). Prompt: %r", reason_name, prompt)
+            return f"⚠️ Response blocked: {reason_name}"
+
+        text: str | None = None
+        try:
+            text = response.text
+        except Exception:
+            text = None
+
+        if text and text.strip():
+            return text.strip()
+
+        candidates = getattr(response, "candidates", None) or []
+        if candidates:
+            finish_reason = getattr(candidates[0], "finish_reason", None)
+            if finish_reason:
+                reason_name = getattr(finish_reason, "name", str(finish_reason))
+                if reason_name not in {"STOP", "FINISH_REASON_UNSPECIFIED"}:
+                    logging.warning("AI response finished with %s.", reason_name)
+                    return f"⚠️ Response unavailable ({reason_name})."
+
+        logging.warning("AI returned an empty response.")
+        return "😕 The AI returned an empty response."
+
+    @staticmethod
+    def _format_reply(user_mention: str, prompt: str, ai_text: str) -> str:
+        clean_prompt = " ".join(prompt.splitlines()).strip()
+        if len(clean_prompt) > MAX_PROMPT_PREVIEW:
+            clean_prompt = clean_prompt[: MAX_PROMPT_PREVIEW - 3] + "..."
+
+        header = f"{user_mention} asked:\n> {clean_prompt}\n\n**AI:**\n"
+        max_body = DISCORD_MAX_MESSAGE_LENGTH - len(header)
+        if len(ai_text) > max_body:
+            suffix = "\n... *(truncated)*"
+            ai_text = ai_text[: max(0, max_body - len(suffix))].rstrip() + suffix
+        return header + ai_text
+
+    @app_commands.command(name="ask", description="Ask Gemini AI a question.")
     @app_commands.describe(prompt="The question or prompt for the AI.")
-    async def ask_command(self, interaction: discord.Interaction, prompt: str):
-        if not self.model:
-            await interaction.response.send_message("AI module not available.", ephemeral=True); return
-
+    @app_commands.checks.cooldown(1, 3.0)
+    async def ask_command(self, interaction: discord.Interaction, prompt: str) -> None:
         await interaction.response.defer(thinking=True)
         try:
-            response = await self.model.generate_content_async(prompt)
-            ai_response_text = ""
-            if response.parts: ai_response_text = response.text
-            elif response.prompt_feedback and response.prompt_feedback.block_reason:
-                 ai_response_text = f"⚠️ Response blocked: {response.prompt_feedback.block_reason.name}"
-                 logging.warning(f"AI blocked: {response.prompt_feedback.block_reason.name}. Prompt: '{prompt}'")
-            else: ai_response_text = "😕 Empty response from AI."; logging.warning(f"AI empty response. Prompt: '{prompt}'")
+            response = await self.client.aio.models.generate_content(
+                model=self.model_name,
+                contents=prompt,
+                config=self.generation_config,
+            )
+            ai_text = self._extract_response_text(response, prompt)
+            message = self._format_reply(interaction.user.mention, prompt, ai_text)
+            await interaction.followup.send(
+                message,
+                allowed_mentions=discord.AllowedMentions(
+                    users=[interaction.user],
+                    everyone=False,
+                    roles=False,
+                ),
+            )
+        except genai_errors.APIError as exc:
+            logging.error("Gemini API error (%s): %s", exc.code, exc.message)
+            await interaction.followup.send(
+                "❌ The AI service returned an error. Please try again later.",
+                ephemeral=True,
+            )
+        except Exception:
+            logging.exception("Unexpected error during AI generation")
+            await interaction.followup.send(
+                "❌ An unexpected error occurred while generating a response.",
+                ephemeral=True,
+            )
 
-            if len(ai_response_text) > 1950: ai_response_text = ai_response_text[:1950] + "... (truncated)" # Adjust limit slightly
 
-            await interaction.followup.send(f">>> {interaction.user.mention} asked:\n> {prompt}\n\n**AI:**\n{ai_response_text}")
+async def setup(bot: commands.Bot) -> None:
+    api_key = _get_api_key()
+    if not api_key:
+        logging.warning("Skipping AICog load: GEMINI_API_KEY / GOOGLE_API_KEY is not set.")
+        return
 
-        except Exception as e:
-            logging.error(f"Error during AI generation: {e}")
-            await interaction.followup.send(f"❌ AI Error: {e}")
-
-
-async def setup(bot: commands.Bot):
-    # Only add cog if API key was valid during initial check
-    if GOOGLE_API_KEY:
-        await bot.add_cog(AICog(bot))
-        logging.info("AICog loaded.")
-    else:
-         logging.error("Skipping AICog load: GOOGLE_API_KEY missing or invalid.")
+    model_name = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+    await bot.add_cog(AICog(bot, api_key=api_key, model_name=model_name))
+    logging.info("AICog loaded.")
